@@ -669,6 +669,13 @@ function migrar(d){
   if (!d.carteiras.length) d.carteiras = b.carteiras;
   d.reserva = {...b.reserva, ...d.reserva};
   d.anual = {proj:{}, real:{}, ...d.anual};
+  // meses fechados antes da correção: o real tinha só a arrecadação; soma a renda extra guardada no fechamento
+  // (só se o valor ainda é o automático; se o usuário corrigiu à mão, fica como está)
+  Object.entries(d.historico || {}).forEach(([k, h]) => {
+    const r = d.anual.real[k], res = h && h.resumo;
+    if (!r || !res || r.extra != null || !(res.rendas > 0)) return;
+    if (Math.abs((Number(r.ganhos) || 0) - (Number(res.arrec) || 0)) < 0.005) { r.ganhos = res.arrec + res.rendas; r.extra = res.rendas; }
+  });
   if (!d.fixos.some(f => f.auto === 'divida')) d.fixos.push(novoDivida());
   d.tipos.forEach(t => { if (!d.tiposCor[t]) d.tiposCor[t] = proximaCor(Object.values(d.tiposCor)); });
   // parcelas sem 1ª parcela: contam a partir do mês em que foram informadas (o mês em edição de hoje)
@@ -2024,7 +2031,8 @@ function vAnual(){
   const ano = S.ui.ano, atual = S.config.mesAtual, modo = S.ui.anualModo, cores = S.ui.cores;
   const ks = MESES.map((_, i) => ym(ano, i + 1));
   const val = (kind, k, f) => {
-    if (f === 'primario') { const g = S.anual[kind][k]?.ganhos, x = S.anual[kind][k]?.fixos; return (g == null && x == null) ? null : (g || 0) - (x || 0); }
+    // resultado primário = ganhos − renda extra − gastos (a renda extra entra nos ganhos, mas não no primário)
+    if (f === 'primario') { const m = S.anual[kind][k] || {}, g = m.ganhos, x = m.fixos; return (g == null && x == null) ? null : (g || 0) - (m.extra || 0) - (x || 0); }
     return S.anual[kind][k]?.[f] ?? null;
   };
 
@@ -2100,7 +2108,7 @@ function vAnual(){
     + card(`Projeção · ${ano}`, tabela('proj'), {cls:'mb',
         dica:`Digite livremente ou use o botão: ganhos de hoje, gastos caindo conforme as parcelas terminam e a reserva crescendo com o aporte do fundo Reserva. Só preenche a partir de ${mesLabel(atual)}.`,
         foot:`<button class="btn" data-act="preencher">${ico('spark')} Preencher a partir do orçamento</button>`})
-    + card(`Real · ${ano}`, tabela('real'), {cls:'mb', dica:'Preenchido ao fechar cada mês (✓). Você pode corrigir qualquer valor.'})
+    + card(`Real · ${ano}`, tabela('real'), {cls:'mb', dica:'Preenchido ao fechar cada mês (✓). Ganhos = arrecadação + renda extra do mês. O resultado primário não conta a renda extra, como no Orçamento. Você pode corrigir qualquer valor.'})
     + card('Real − Projeção', desvio, {cls:'mb'})
     + (hist ? card(`Meses fechados · ${ano}`, hist) : '');
 }
@@ -3047,7 +3055,9 @@ async function fecharMes(){
 
   const snap = JSON.stringify(S);
   const res = reservaTotal();
-  S.anual.real[mes] = {ganhos:c.arrec, fixos:c.totalFixos, reserva:res};
+  // ganhos do mês = arrecadação (salário etc.) + renda extra lançada no caixa; "extra" fica guardado à parte
+  // porque o resultado primário não inclui a renda extra (ela vai direto para o caixa, como no Orçamento)
+  S.anual.real[mes] = {ganhos:c.arrec + c.rendas, extra:c.rendas, fixos:c.totalFixos, reserva:res};
   S.patrimonioHist[mes] = {reserva:res, invest:valorInvestimentos(), bens:totalBens(), divida:saldoDevedorEm(mes)};
   S.historico[mes] = {
     fechadoEm: new Date().toISOString(),
