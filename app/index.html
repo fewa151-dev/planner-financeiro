@@ -890,6 +890,8 @@ let M = (() => { try { return JSON.parse(localStorage.getItem(MKT_KEY)) || {}; }
 M.q = M.q || {}; M.erros = M.erros || {};
 // erro de cotação vale 6 horas e depois o app tenta de novo (antes ficava para sempre)
 Object.keys(M.erros).forEach(s => { if (typeof M.erros[s] !== 'object') M.erros[s] = {msg: String(M.erros[s]), ts: 0}; });
+// séries baixadas como "max" vieram mensais ou trimestrais: descarta para baixar de novo, diárias
+Object.keys(M.q).forEach(s => { if (M.q[s] && M.q[s].range === 'max') delete M.q[s]; });
 /* prox/falhas: quando tentar de novo um símbolo que falhou (espera 1, 2, 4… até 30 min) */
 const mkt = {carregando:false, offline:false, semServico:false, parcial:[], tentativa:0, prox:{}, falhas:{}};
 function salvarMkt(){ try { localStorage.setItem(MKT_KEY, JSON.stringify(M)); } catch (e) {} }
@@ -947,6 +949,12 @@ function precoEm(sym, iso){
 }
 /* como precoEm, mas sem inventar: antes do início do histórico ou num buraco de mais de 10 dias devolve null
    (usado nas linhas dos índices, para não aparecer um "salto" falso) */
+/* aporte mais antigo que o histórico de cotações (o Yahoo dá até 10 anos): o preço usado é o mais antigo que existe */
+function semCotacaoNoDia(ap, a){
+  const q = M.q[simbolo(a)];
+  if (ap.precoAuto === false || !q || !q.d || !q.d.length || !ap.data || ap.data >= q.d[0]) return '';
+  return `<div class="sub2 neg" style="padding:0" data-tip="${esc(tipHTML('Sem cotação desse dia', [['Cotação mais antiga', dataBR(q.d[0])], ['Para ficar exato', 'digite o preço pago']]))}">sem cotação do dia</div>`;
+}
 function precoSemBuraco(sym, iso){
   const q = M.q[sym]; if (!q || !q.d || !q.d.length || iso < q.d[0]) return null;
   if (iso >= q.d[q.d.length - 1]) return iso >= hojeISO() ? (q.preco ?? q.c[q.c.length - 1]) : q.c[q.c.length - 1];
@@ -984,7 +992,8 @@ const erroRede = msg => Object.assign(new Error(msg), {offline: true});
 function guardarSerie(sym, n, range){
   const v = M.q[sym], temVelho = !!(v && v.d && v.d.length && n.d.length);
   // resposta só com o preço de hoje (Google Finance, quando o Yahoo bloqueia): emenda no que já existe, nunca substitui
-  const curta = temVelho && (n.semHist || RANGES.indexOf(range) < RANGES.indexOf(v.range || '1mo'));
+  // só a atualização de 1 mês é emendada; qualquer outro período pedido é o histórico inteiro e substitui o guardado
+  const curta = temVelho && (n.semHist || (range === '1mo' && v.range !== '1mo'));
   // buraco entre o histórico guardado e o trecho novo: emenda agora e pede o histórico inteiro de novo em seguida
   const buraco = curta && v.d[v.d.length - 1] < isoMenosDias(n.d[0], 7);
   let d = n.d, c = n.c, f = n.f;
@@ -1063,7 +1072,8 @@ async function emFila(itens, n, fn){
 const primeiraData = () => S.aportes.map(a => a.data).filter(Boolean).sort()[0] || null;
 function rangePara(iso){
   const dias = (Date.now() - new Date(iso + 'T12:00:00').getTime()) / 864e5 + 10;
-  return dias <= 31 ? '1mo' : dias <= 92 ? '3mo' : dias <= 183 ? '6mo' : dias <= 366 ? '1y' : dias <= 731 ? '2y' : dias <= 1826 ? '5y' : dias <= 3652 ? '10y' : 'max';
+  // no máximo 10 anos: com "max" o Yahoo devolve um ponto por mês ou por trimestre, e as linhas viram bolinhas soltas
+  return dias <= 31 ? '1mo' : dias <= 92 ? '3mo' : dias <= 183 ? '6mo' : dias <= 366 ? '1y' : dias <= 731 ? '2y' : dias <= 1826 ? '5y' : '10y';
 }
 
 /* ativos que têm cotação: os dos investimentos e os da reserva com ticker */
@@ -1894,7 +1904,7 @@ function vReserva(){
         <td style="width:130px"><select class="f" data-set="aportes:${ap.id}:tipo"><option value="compra"${ap.tipo !== 'venda' ? ' selected' : ''}>Aporte</option><option value="venda"${ap.tipo === 'venda' ? ' selected' : ''}>Resgate</option></select></td>
         ${p.manual ? '<td class="r muted v">—</td><td class="r muted v">—</td>' : `
         <td class="r">${inNum(`aportes:${ap.id}:qtd`, c.qtd, {cls: ap.fixo === 'qtd' ? 'lock' : 'calc', fmt: fmtQ})}</td>
-        <td class="r">${inNum(`aportes:${ap.id}:preco`, c.preco, {cls: ap.precoAuto === false ? 'lock' : 'calc', fmt: fmtP})}</td>`}
+        <td class="r">${inNum(`aportes:${ap.id}:preco`, c.preco, {cls: ap.precoAuto === false ? 'lock' : 'calc', fmt: fmtP})}${semCotacaoNoDia(ap, a)}</td>`}
         <td class="r">${inNum(`aportes:${ap.id}:valor`, c.valor, {cls: p.manual || ap.fixo !== 'qtd' ? 'lock' : 'calc'})}</td>
         ${acts('aportes', ap.id, {ord:false})}</tr>`; }).join('');
     return `<tr class="apbox"><td colspan="10"><div class="inner">
@@ -2276,7 +2286,7 @@ function vInvestimentos(){
         <td style="width:120px"><select class="f" data-set="aportes:${ap.id}:tipo"><option value="compra"${ap.tipo !== 'venda' ? ' selected' : ''}>Compra</option><option value="venda"${ap.tipo === 'venda' ? ' selected' : ''}>Venda</option></select></td>
         ${p.manual ? '<td class="r muted v">—</td><td class="r muted v">—</td>' : `
         <td class="r">${inNum(`aportes:${ap.id}:qtd`, c.qtd, {cls: ap.fixo === 'qtd' ? 'lock' : 'calc', fmt: fmtQ})}</td>
-        <td class="r">${inNum(`aportes:${ap.id}:preco`, c.preco, {cls: ap.precoAuto === false ? 'lock' : 'calc', fmt: fmtP})}</td>`}
+        <td class="r">${inNum(`aportes:${ap.id}:preco`, c.preco, {cls: ap.precoAuto === false ? 'lock' : 'calc', fmt: fmtP})}${semCotacaoNoDia(ap, a)}</td>`}
         <td class="r">${inNum(`aportes:${ap.id}:valor`, c.valor, {cls: p.manual || ap.fixo !== 'qtd' ? 'lock' : 'calc'})}</td>
         ${acts('aportes', ap.id, {ord:false})}</tr>`; }).join('');
     return `<tr class="apbox"><td colspan="11"><div class="inner">
