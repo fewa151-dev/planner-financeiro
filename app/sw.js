@@ -3,7 +3,7 @@
    - Ícones e manifesto: usa o guardado e atualiza em segundo plano.
    - Fontes do Google: guardadas na primeira vez.
    - Cotações, juros e Google Drive: sempre direto da internet (nunca guardados aqui). */
-const VERSAO = 'planner-v1';
+const VERSAO = 'planner-v2';
 const BASE = ['./', './index.html', './manifest.webmanifest', './icons/icone.svg',
               './icons/icon-192.png', './icons/icon-512.png', './icons/maskable-512.png', './icons/apple-touch-icon.png'];
 
@@ -24,8 +24,13 @@ self.addEventListener('fetch', e => {
   if (url.pathname.includes('/api/')) return;                         // servidor local de cotações
 
   if (req.mode === 'navigate' || url.pathname.endsWith('/index.html') || url.pathname.endsWith('/')) {
-    e.respondWith(fetch(req).then(r => { const c = r.clone(); caches.open(VERSAO).then(x => x.put(req, c)); return r; })
-      .catch(() => caches.match(req).then(r => r || caches.match('./index.html'))));
+    // "no-cache": sempre confere com o site, para uma atualização aparecer na hora (o GitHub manda guardar 10 minutos)
+    e.respondWith(fetch(req.url, {cache: 'no-cache', credentials: 'same-origin'}).then(r => {
+      if (r.ok) { const c = r.clone(); caches.open(VERSAO).then(x => x.put(req, c)); return r; }
+      // endereço que não existe dentro do app (link antigo, página trocada): volta para o início em vez de mostrar 404
+      if (r.status === 404 && req.mode === 'navigate') return Response.redirect(self.registration.scope, 302);
+      return r;
+    }).catch(() => caches.match(req).then(r => r || caches.match('./index.html'))));
     return;
   }
   if (fontes) {

@@ -200,7 +200,7 @@
   .lc .ytk{fill:var(--muted);font-size:11px;text-anchor:end}
   .lc .xtk{fill:var(--muted);font-size:11px;text-anchor:middle}
   .lc .ref{stroke:var(--ink2);stroke-width:1.5;stroke-dasharray:6 5;opacity:.75}
-  .lc .reflbl{fill:var(--ink2);font-size:11px;font-weight:700}
+  .lc .reflbl{fill:var(--ink2);font-size:11px;font-weight:700;paint-order:stroke;stroke:var(--panel);stroke-width:4px;stroke-linejoin:round}
   .lc .elbl{font-size:11px;font-weight:700;fill:var(--ink2)}
   .lc .band rect{fill:transparent}
   .lc .band line{stroke:transparent;stroke-width:1}
@@ -545,11 +545,13 @@ const sum = a => a.reduce((x, y) => x + (Number(y) || 0), 0);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
 const brl = v => (Number(v) || 0).toLocaleString('pt-BR', {style:'currency', currency:'BRL'});
-const brl0 = v => (Number(v) || 0).toLocaleString('pt-BR', {style:'currency', currency:'BRL', maximumFractionDigits:0});
 const fmtIn = v => (v == null || isNaN(v)) ? '' :
   (Math.round(v * 100) / 100).toLocaleString('pt-BR', {minimumFractionDigits:2, maximumFractionDigits:2, useGrouping:false});
-const pct = v => (Number(v) || 0).toLocaleString('pt-BR', {minimumFractionDigits:1, maximumFractionDigits:1}) + '%';
-const kfmt = v => Math.abs(v) >= 1000 ? (v / 1000).toLocaleString('pt-BR', {maximumFractionDigits:1}) + 'k' : v.toLocaleString('pt-BR', {maximumFractionDigits:0});
+/* valores sempre exatos: reais com centavos e porcentagens com 2 casas (nada de "R$ 6" ou "1,2k") */
+const pct = v => (Number(v) || 0).toLocaleString('pt-BR', {minimumFractionDigits:2, maximumFractionDigits:2}) + '%';
+const pctF = v => (v > 0 ? '+' : '') + pct(v);   // porcentagem com sinal (rentabilidade)
+/* eixo dos gráficos em reais: valor inteiro da marcação, sem abreviar (R$ 12.000, não 12k) */
+const fmtEixo = v => v.toLocaleString('pt-BR', {style:'currency', currency:'BRL', minimumFractionDigits: Number.isInteger(v) ? 0 : 2, maximumFractionDigits:2});
 const sg = v => v < 0 ? 'neg' : '';
 
 /* Aceita "1234,56", "1.234,56", "1234.56", "2.212" (milhar) e contas simples como "5,10*23". */
@@ -943,6 +945,15 @@ function precoEm(sym, iso){
   while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (q.d[mid] <= iso) lo = mid; else hi = mid - 1; }
   return q.c[lo];
 }
+/* como precoEm, mas sem inventar: antes do início do histórico ou num buraco de mais de 10 dias devolve null
+   (usado nas linhas dos índices, para não aparecer um "salto" falso) */
+function precoSemBuraco(sym, iso){
+  const q = M.q[sym]; if (!q || !q.d || !q.d.length || iso < q.d[0]) return null;
+  if (iso >= q.d[q.d.length - 1]) return iso >= hojeISO() ? (q.preco ?? q.c[q.c.length - 1]) : q.c[q.c.length - 1];
+  let lo = 0, hi = q.d.length - 1;
+  while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (q.d[mid] <= iso) lo = mid; else hi = mid - 1; }
+  return (new Date(iso) - new Date(q.d[lo])) / 864e5 > 10 ? null : q.c[lo];
+}
 /* quanto vale 1 unidade da moeda em reais; o Yahoo não tem BTC/BRL, então BTC = BTC/US$ × US$/R$ */
 function fxEm(moeda, iso){
   if (!moeda || moeda === 'BRL') return 1;
@@ -971,8 +982,11 @@ const erroRede = msg => Object.assign(new Error(msg), {offline: true});
 /* guarda a série de um símbolo. Uma atualização curta (1 mês) é emendada no histórico longo já guardado;
    o fator de dividendos do trecho antigo é reescalado para continuar coerente com o trecho novo. */
 function guardarSerie(sym, n, range){
-  const v = M.q[sym];
-  const curta = v && v.d && v.d.length && n.d.length && RANGES.indexOf(range) < RANGES.indexOf(v.range || '1mo');
+  const v = M.q[sym], temVelho = !!(v && v.d && v.d.length && n.d.length);
+  // resposta só com o preço de hoje (Google Finance, quando o Yahoo bloqueia): emenda no que já existe, nunca substitui
+  const curta = temVelho && (n.semHist || RANGES.indexOf(range) < RANGES.indexOf(v.range || '1mo'));
+  // buraco entre o histórico guardado e o trecho novo: emenda agora e pede o histórico inteiro de novo em seguida
+  const buraco = curta && v.d[v.d.length - 1] < isoMenosDias(n.d[0], 7);
   let d = n.d, c = n.c, f = n.f;
   if (curta) {
     let i = v.d.findIndex(x => x >= n.d[0]); if (i < 0) i = v.d.length;
@@ -981,8 +995,10 @@ function guardarSerie(sym, n, range){
     f = (v.f || f) ? (v.f ? v.f.slice(0, i).map(x => x * k) : Array(i).fill(k)).concat(f || n.d.map(() => 1)) : null;
   }
   if (f && !f.some(x => Math.abs(x - 1) > 1e-7)) f = null;   // sem dividendos: não precisa guardar
+  // sem histórico nenhum guardado e a resposta só tem o preço de hoje: tenta o histórico de novo em 30 minutos
+  const tsLongo = buraco ? 0 : curta ? (v.tsLongo || 0) : n.semHist ? Date.now() - 23.5 * 3600e3 : Date.now();
   M.q[sym] = {preco: n.preco ?? c[c.length - 1] ?? null, moeda: n.moeda, nome: n.nome || (v && v.nome) || sym, ts: Date.now(),
-              range: curta ? v.range : range, tsLongo: curta ? (v.tsLongo || 0) : Date.now(), fonte: n.fonte || '', d, c, f};
+              range: curta ? v.range : n.semHist ? '1mo' : range, tsLongo, fonte: n.fonte || '', d, c, f};
   delete M.erros[sym]; delete mkt.prox[sym]; delete mkt.falhas[sym];
 }
 
@@ -1035,7 +1051,8 @@ async function baixar(sym, range){
     if (d.length && d[d.length - 1] === iso) { c[c.length - 1] = v; f[f.length - 1] = fi; } else { d.push(iso); c.push(v); f.push(fi); }
   });
   guardarSerie(sym, {preco: meta.regularMarketPrice ?? c[c.length - 1] ?? null, moeda: meta.currency || 'BRL',
-                     nome: meta.longName || meta.shortName || sym, d, c, f: adj ? f : null, fonte: meta.fonte || 'yahoo'}, range);
+                     nome: meta.longName || meta.shortName || sym, d, c, f: adj ? f : null, fonte: meta.fonte || 'yahoo',
+                     semHist: !!meta.semHistorico || d.length <= 1}, range);
 }
 /* roda "fn" em cada item, no máximo "n" ao mesmo tempo (muitos pedidos juntos fazem o provedor bloquear) */
 async function emFila(itens, n, fn){
@@ -1165,10 +1182,11 @@ function fmtM(v, moeda = 'BRL'){
 const fmtMS = (v, moeda) => v == null || isNaN(v) ? '—' : (v > 0 ? '+ ' : v < 0 ? '− ' : '') + fmtM(Math.abs(v), moeda);
 
 /* custo/valor em R$ e também na moeda da carteira (convertido pelo câmbio do dia de cada aporte e pelo de hoje) */
-/* Ativos com cotação da Reserva (tipo "ticker") contam o retorno total: os dividendos entram como se reinvestidos
-   (cotas "ajustadas" u = cotas ÷ fator de dividendos do dia da compra). Nos investimentos o fator é sempre 1. */
+/* Todo ativo com cotação conta o retorno total: os dividendos entram como se fossem reinvestidos
+   (cotas "ajustadas" u = cotas ÷ fator de dividendos do dia da compra). Ex.: o preço do SGOV quase não sai do lugar;
+   o rendimento dele vem dos dividendos mensais (US$ 26 de fev/2022 viram ~US$ 31,50, e não US$ 26,18). */
 function posicao(a, ate = null){
-  const manual = ehManual(a), moeda = moedaDe(a), sym = manual ? '' : simbolo(a), ref = refDe(a), total = ehTicker(a) && !manual;
+  const manual = ehManual(a), moeda = moedaDe(a), sym = manual ? '' : simbolo(a), ref = refDe(a), total = !manual;
   const fator = iso => total ? fatorEm(sym, iso) : 1;
   let u = 0, comprada = 0, custo = 0, custoMoeda = 0, custoC = 0, semFx = false, semCambio = false;
   for (const ap of aportesDe(a.id)) {
@@ -1429,14 +1447,16 @@ function niceTicks(lo, hi, n = 4){
 }
 
 /* linhas: series [{label, cor, valores, tracejada}] ; ref {valor, label} ; tip(i) -> html */
-function lineSVG(w, h, {labels, series, ref, tip, rotuloFim = false, yfmt = kfmt, pontos = true}){
+function lineSVG(w, h, {labels, series, ref, tip, rotuloFim = false, yfmt = fmtEixo, pontos = true}){
   const vals = series.flatMap(s => s.valores).filter(v => v != null);
   if (ref) vals.push(ref.valor);
   if (!vals.length) return `<div class="empty">Sem dados para mostrar ainda.</div>`;
   if (w < 460) rotuloFim = false;   // celular: rótulos ficam só na legenda
-  const pl = 46, pr = rotuloFim ? 96 : ref ? (w < 460 ? 58 : 96) : 14, pt = 12, pb = 26;
-  const iw = Math.max(10, w - pl - pr), ih = h - pt - pb, n = labels.length;
   const tk = niceTicks(Math.min(0, ...vals), Math.max(...vals)), lo = tk[0], hi = tk[tk.length - 1];
+  // margem esquerda do tamanho do maior rótulo do eixo (valores inteiros, sem abreviar)
+  const pl = Math.max(46, Math.ceil(Math.max(...tk.map(t => String(yfmt(t)).length)) * 6.4) + 14);
+  const pr = rotuloFim ? 96 : 14, pt = 12, pb = 26;
+  const iw = Math.max(10, w - pl - pr), ih = h - pt - pb, n = labels.length;
   const X = i => pl + (n <= 1 ? iw / 2 : i * iw / (n - 1));
   const Y = v => pt + ih - (v - lo) / (hi - lo) * ih;
   let s = `<svg class="lc" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}">`;
@@ -1445,7 +1465,8 @@ function lineSVG(w, h, {labels, series, ref, tip, rotuloFim = false, yfmt = kfmt
   const mostrar = labels.map((_, i) => i).filter(i => i % passo === 0);
   if (n && mostrar[mostrar.length - 1] !== n - 1) { if (mostrar.length && X(n - 1) - X(mostrar[mostrar.length - 1]) < 42) mostrar.pop(); mostrar.push(n - 1); }
   mostrar.forEach(i => { s += `<text class="xtk" x="${X(i)}" y="${h - 6}">${esc(labels[i])}</text>`; });
-  if (ref) { const y = Y(ref.valor); s += `<line class="ref" x1="${pl}" x2="${pl + iw}" y1="${y}" y2="${y}"/><text class="reflbl" x="${pl + iw + 8}" y="${y + 4}">${esc(ref.label)}</text>`; }
+  // linha de referência (meta): o rótulo fica dentro do gráfico, acima da linha, no canto direito
+  if (ref) { const y = Y(ref.valor), yl = y - 6 < pt + 10 ? y + 15 : y - 6; s += `<line class="ref" x1="${pl}" x2="${pl + iw}" y1="${y}" y2="${y}"/><text class="reflbl" x="${pl + iw - 4}" y="${yl}" text-anchor="end">${esc(ref.label)}</text>`; }
   const fins = [], marcas = labels.map(() => '');
   series.forEach(se => {
     let d = '', pen = false;
@@ -1492,7 +1513,9 @@ function donutSVG(itens, {size = 220, esp = 30, titulo = 'TOTAL', total} = {}){
       a = a1;
     });
   }
-  s += `<text class="ct1" x="${c}" y="${c - 6}">${esc(titulo)}</text><text class="ct2" x="${c}" y="${c + 18}">${esc(total ?? brl0(tot))}</text>`;
+  // total exato no meio; a letra diminui se o número não couber no furo da rosca
+  const txt = total ?? brl(tot), fs = Math.max(11, Math.min(20, (r0 * 2 - 18) / (String(txt).length * 0.62)));
+  s += `<text class="ct1" x="${c}" y="${c - 6}">${esc(titulo)}</text><text class="ct2" x="${c}" y="${c + 18}" style="font-size:${fs.toFixed(1)}px">${esc(txt)}</text>`;
   return s + '</svg>';
 }
 function legenda(itens, {cor = null} = {}){
@@ -1662,7 +1685,7 @@ function vContas(){
       <div class="kpis">
         ${kpi('Falta pagar', brl(falta), `${nPagos} de ${itens.length} contas pagas`, 'contas', {hero:true, cls: falta <= 0.005 && itens.length ? 'pos' : ''})}
         ${kpi('Já pago', brl(pago), total ? `${pct(pago / total * 100)} do mês` : 'nada a pagar', 'check', {cls: pago > 0 ? 'pos' : ''})}
-        ${kpi('Total do mês', brl(total), `impostos ${brl0(tImp)} · fixos ${brl0(tFix)}`, 'wallet')}
+        ${kpi('Total do mês', brl(total), `impostos ${brl(tImp)} · fixos ${brl(tFix)}`, 'wallet')}
         ${kpi('Faturas dos cartões', brl(tFat), `faturas de ${mesAbrev(mes)}`, 'divida')}
       </div>
       <section class="card contas">
@@ -1929,7 +1952,7 @@ function vReserva(){
       ${tile('Selic meta', pctA(b.selic && b.selic.valor), 'ao ano · Copom')}
       ${tile('CDI', pctA(b.cdiAno && b.cdiAno.valor), `ao ano${b.cdiAno ? ' · ' + dataBR(b.cdiAno.data) : ''}`)}
       ${tile('IPCA 12 meses', pctA(b.ipca && b.ipca.valor), `inflação${b.ipca ? ' · ' + mesLabel(b.ipca.data.slice(0, 7)) : ''}`)}
-      ${tile('Sua reserva rende', taxaRes == null ? '—' : '≈ ' + pctA(taxaRes), mediaCDI == null ? 'informe o % do CDI' : `${mediaCDI.toLocaleString('pt-BR', {maximumFractionDigits:1})}% do CDI em média${b.ipca && taxaRes != null ? ` · ${pctA(taxaRes - b.ipca.valor)} acima da inflação` : ''}`)}
+      ${tile('Sua reserva rende', taxaRes == null ? '—' : '≈ ' + pctA(taxaRes), mediaCDI == null ? 'informe o % do CDI' : `${pct(mediaCDI)} do CDI em média${b.ipca && taxaRes != null ? ` · ${pctA(taxaRes - b.ipca.valor)} acima da inflação` : ''}`)}
     </div>` : `<p class="muted" style="margin:0">${juros.carregando ? 'Buscando as taxas no Banco Central…' : 'Taxas indisponíveis agora. Verifique a internet e clique em Atualizar juros.'}</p>`,
     {right:`<button class="btn" data-act="juros">${ico('spark')} Atualizar juros</button>`, cls:'mb', dica:'Dados públicos do Banco Central (séries SGS). Valores brutos, antes do imposto de renda.'});
 
@@ -1942,7 +1965,7 @@ function vReserva(){
     evo = (w, hh) => lineSVG(w, hh, {
       labels: hs.map(x => mesCurto(x.k)),
       series: [{label:'Reserva', cor:'#9085e9', valores: hs.map(x => x.saldo)}],
-      ref: meta ? {valor: meta, label: 'Meta ' + kfmt(meta)} : null,
+      ref: meta ? {valor: meta, label: 'Meta ' + brl(meta)} : null,
       tip: i => { const x = hs[i]; return tipHTML(mesLabel(x.k) + (x.k === hojeYM() ? ' (até hoje)' : ''), [['Saldo', brl(x.saldo)],
         ['Rendimento no mês', `${brlS(x.ganho)} (${pctS(x.r)})`], ['Aportes no mês', x.aportes ? brlS(x.aportes) : '—'], ...(meta ? [['Da meta', pct(x.saldo / meta * 100)]] : [])]); },
     });
@@ -1954,7 +1977,7 @@ function vReserva(){
     evo = (w, hh) => lineSVG(w, hh, {
       labels: ks.map(mesCurto),
       series: [{label:'Reserva', cor:'#9085e9', valores: ks.map(k => pts[k])}],
-      ref: meta ? {valor: meta, label: 'Meta ' + kfmt(meta)} : null,
+      ref: meta ? {valor: meta, label: 'Meta ' + brl(meta)} : null,
       tip: i => tipHTML(mesLabel(ks[i]), [['Reserva', brl(pts[ks[i]])], ...(meta ? [['Da meta', pct(pts[ks[i]] / meta * 100)]] : [])]),
     });
   }
@@ -2006,15 +2029,15 @@ function vAnual(){
       const k = ks[i], linhas = [];
       SERIES.forEach(se => {
         const r = val('real', k, se.k), p = val('proj', k, se.k);
-        const txt = modo === 'real' ? (r == null ? '—' : brl0(r)) : modo === 'proj' ? (p == null ? '—' : brl0(p))
-                  : `${r == null ? '—' : brl0(r)} / ${p == null ? '—' : brl0(p)}`;
+        const txt = modo === 'real' ? (r == null ? '—' : brl(r)) : modo === 'proj' ? (p == null ? '—' : brl(p))
+                  : `${r == null ? '—' : brl(r)} / ${p == null ? '—' : brl(p)}`;
         linhas.push([se.label.replace(' de contingência', ''), txt]);
       });
       return tipHTML(mesLabel(k) + (modo === 'ambos' ? ' · real / proj.' : ''), linhas);
     },
   });
 
-  const cols = `<colgroup><col style="width:150px">${ks.map(() => '<col>').join('')}<col style="width:96px"></colgroup>`;
+  const cols = `<colgroup><col style="width:150px">${ks.map(() => '<col>').join('')}<col style="width:116px"></colgroup>`;
   const head = `<thead><tr><th></th>${ks.map((k, i) => `<th class="r${k === atual ? ' cur' : ''}">${MESES[i]}${S.historico[k] ? ' ✓' : ''}</th>`).join('')}<th class="r">Ano</th></tr></thead>`;
   const cc = k => k === atual ? ' cur' : '';
   const tabela = kind => {
@@ -2024,7 +2047,7 @@ function vAnual(){
       const celulas = f === 'primario'
         ? ks.map((k, i) => `<td class="v${cc(k)} ${vals[i] != null && vals[i] < 0 ? 'neg' : ''}">${vals[i] == null ? '' : fmtIn(vals[i])}</td>`).join('')
         : ks.map(k => `<td class="${cc(k).trim()}">${inNum(`${kind}:${k}:${f}`, val(kind, k, f), {cls:'lock'})}</td>`).join('');
-      return `<tr class="${f === 'primario' ? 'calc' : ''}"><td><span class="dotc" style="--c:${esc(cores[f])};margin-right:7px"></span>${se.label.replace(' de contingência', '')}</td>${celulas}<td class="yt">${tot == null ? '' : brl0(tot)}</td></tr>`;
+      return `<tr class="${f === 'primario' ? 'calc' : ''}"><td><span class="dotc" style="--c:${esc(cores[f])};margin-right:7px"></span>${se.label.replace(' de contingência', '')}</td>${celulas}<td class="yt">${tot == null ? '' : brl(tot)}</td></tr>`;
     };
     return `<div class="tw"><table class="cal">${cols}${head}<tbody>${SERIES.map(s => linha(s.k)).join('')}</tbody></table></div>`;
   };
@@ -2095,7 +2118,7 @@ function vPatrimonio(){
   const varMes = ant ? agora.pl - ant.pl : null;
   const modo = S.ui.patModo === 'valores' ? 'valores' : 'rent';
   const rent = rentabilidadeMensal(), rUlt = rent[rent.length - 1];
-  const yfmt = v => (v > 0 ? '+' : '') + v.toLocaleString('pt-BR', {maximumFractionDigits: Math.abs(v) < 10 ? 2 : 1}) + '%';
+  const yfmt = pctF;
   // recorte do período escolhido (meses)
   const cm = corteMes('pat');
   const rentP = rent.filter(x => x.k >= cm);
@@ -2104,7 +2127,7 @@ function vPatrimonio(){
   const rentChart = (w, h) => rentP.length ? lineSVG(w, h, {
     labels: rentP.map(x => mesCurto(x.k)), yfmt, rotuloFim: false,
     series: [{label:'Rentabilidade no mês', cor:'#199e70', valores: rentP.map(x => x.r)}],
-    tip: i => tipHTML(mesLabel(rentP[i].k) + (rentP[i].k === hojeYM() ? ' (até hoje)' : ''), [['No mês', yfmt(rentP[i].r)], ['Acumulada desde o início', yfmt(rentP[i].acum)], ['Rendimento', brlS(rentP[i].ganho)], ['Valor que rende', brl0(rentP[i].V)]]),
+    tip: i => tipHTML(mesLabel(rentP[i].k) + (rentP[i].k === hojeYM() ? ' (até hoje)' : ''), [['No mês', yfmt(rentP[i].r)], ['Acumulada desde o início', yfmt(rentP[i].acum)], ['Rendimento', brlS(rentP[i].ganho)], ['Valor que rende', brl(rentP[i].V)]]),
   }) : `<div class="empty">${rent.length ? 'Sem rentabilidade neste período.' : 'Lance aportes com data em Investimentos ou na Reserva para ver a rentabilidade.'}</div>`;
 
   const plChart = (w, h) => lineSVG(w, h, {
@@ -2112,8 +2135,8 @@ function vPatrimonio(){
     series: [{label:'Patrimônio líquido', curto:'Líquido', cor:'#3987e5', valores: serieP.map(s => s.pl)},
              {label:'Ativos', curto:'Ativos', cor:'#199e70', valores: serieP.map(s => s.ativos)},
              {label:'Passivos', curto:'Passivos', cor:'#d95926', valores: serieP.map(s => s.divida)}],
-    tip: i => tipHTML(mesLabel(ksP[i]), [['Patrimônio líquido', brl0(serieP[i].pl)], ['Reserva', brl0(serieP[i].reserva)],
-               ['Investimentos', brl0(serieP[i].invest)], ['Bens', brl0(serieP[i].bens)], ['Dívidas', '− ' + brl0(serieP[i].divida)]]),
+    tip: i => tipHTML(mesLabel(ksP[i]), [['Patrimônio líquido', brl(serieP[i].pl)], ['Reserva', brl(serieP[i].reserva)],
+               ['Investimentos', brl(serieP[i].invest)], ['Bens', brl(serieP[i].bens)], ['Dívidas', '− ' + brl(serieP[i].divida)]]),
   });
   const comp = [{label:'Investimentos', valor:agora.invest, cor:'#3987e5'}, {label:'Reserva de contingência', valor:agora.reserva, cor:'#199e70'},
                 {label:'Bens', valor:agora.bens, cor:'#c98500'}].filter(i => i.valor > 0);
@@ -2191,7 +2214,7 @@ function vInvestimentos(){
   const rr = rendRef(ref), T = soma(ativosSel, rr !== 'BRL');
   const totBTC = ref === 'BTC' ? sum(ativosSel.map(a => P[a.id].atualC ?? 0)) : null;
   const cmp = S.ui.invCmp;
-  const yfmt = v => (v > 0 ? '+' : '') + v.toLocaleString('pt-BR', {maximumFractionDigits:1}) + '%';
+  const yfmt = pctF;
 
   const grafico = (w, h) => {
     const s = serieRendimento(ativosSel, rr);
@@ -2200,7 +2223,12 @@ function vInvestimentos(){
     const passo = Math.ceil(pts.length / 240); pts = pts.filter((p, i) => i % passo === 0 || i === pts.length - 1);
     const base = pts[0], dias = (new Date(pts[pts.length - 1].d) - new Date(base.d)) / 864e5;
     const rot = d => dias > 370 ? mesCurto(d.slice(0, 7)) : d.slice(8) + '/' + d.slice(5, 7);
-    const idxS = k => { const sym = IDX[k].sym, b = precoEm(sym, base.d); return b ? pts.map(p => { const v = precoEm(sym, p.d); return v == null ? null : (v / b - 1) * 100; }) : null; };
+    /* índice no gráfico: só onde há cotação de verdade. Num buraco do histórico a linha some em vez de repetir
+       o último valor e depois "pular"; começa em 0% no primeiro dia com cotação */
+    const idxS = k => {
+      const sym = IDX[k].sym, vals = pts.map(p => precoSemBuraco(sym, p.d)), b = vals.find(v => v != null);
+      return b ? vals.map(v => v == null ? null : (v / b - 1) * 100) : null;
+    };
     const series = [{label:'Carteira', curto:'Carteira', cor:COR_CARTEIRA, valores: pts.map(p => (p.idx / base.idx - 1) * 100)}];
     const extra = {};
     ['sp', 'ibov'].forEach(k => { if (cmp[k] && M.q[IDX[k].sym]) { extra[k] = idxS(k); if (extra[k]) series.push({label:IDX[k].label, curto:IDX[k].label, cor:IDX[k].cor, valores:extra[k]}); } });
@@ -2218,7 +2246,7 @@ function vInvestimentos(){
   const variacao = sym => { const q = M.q[sym]; if (!q || !q.c || !q.c.length) return null; const prev = q.d[q.d.length - 1] >= hojeISO() ? q.c[q.c.length - 2] : q.c[q.c.length - 1]; return prev ? (q.preco / prev - 1) * 100 : null; };
   const usd = fxEm('USD', hojeISO()), btc = fxEm('BTC', hojeISO());
   const vBtc = (() => { const a = variacao('BTC-USD'), b = variacao('USDBRL=X'); return a == null || b == null ? null : ((1 + a / 100) * (1 + b / 100) - 1) * 100; })();
-  const pillFx = (rot, val, v) => val == null ? '' : `<span class="pill" data-tip="${esc(tipHTML(rot, [['Cotação', brl(val)], ['Variação no dia', v == null ? '—' : pctS(v)]]))}">${rot} <b style="color:var(--ink)">${val >= 1e4 ? brl0(val) : brl(val)}</b>${v == null ? '' : `<span class="${v < 0 ? 'neg' : 'pos'}" style="font-size:12px">${pctS(v)}</span>`}</span>`;
+  const pillFx = (rot, val, v) => val == null ? '' : `<span class="pill" data-tip="${esc(tipHTML(rot, [['Cotação', brl(val)], ['Variação no dia', v == null ? '—' : pctS(v)]]))}">${rot} <b style="color:var(--ink)">${brl(val)}</b>${v == null ? '' : `<span class="${v < 0 ? 'neg' : 'pos'}" style="font-size:12px">${pctS(v)}</span>`}</span>`;
   const cambio = pillFx('Dólar', usd, variacao('USDBRL=X')) + pillFx('Bitcoin', btc, vBtc);
   const aviso = !mkt.offline ? '' : mkt.semServico
     ? `<div class="warn" style="margin:0 0 16px">Nenhum serviço de cotações configurado neste aparelho. Configure em <button class="lnk" data-act="tab" data-arg="config">Ajustes → Serviço de cotações</button>. Enquanto isso, aparecem os últimos valores salvos.</div>`
@@ -2318,7 +2346,7 @@ function vInvestimentos(){
         ${kpi('Total investido', fmtM(T.custo, rr), `${ativosSel.length} ${ativosSel.length === 1 ? 'ativo' : 'ativos'}`, 'wallet')}
         ${kpi('Rendimento', fmtMS(T.rend, rr), T.custo ? `${pctS(T.pct)} sobre o investido${rr !== 'BRL' ? ` em ${rr}` : ref === 'BTC' ? ' em reais' : ''}` : 'sem aportes ainda', 'spark', {cls: T.rend < 0 ? 'neg' : T.rend > 0 ? 'pos' : ''})}
         ${kpi('Maior posição', (() => { const m = ativosSel.map(a => ({a, v:P[a.id].atual ?? P[a.id].custo})).sort((x, y) => y.v - x.v)[0]; return m && m.v ? esc(m.a.ticker || m.a.nome || '—') : '—'; })(),
-              (() => { const m = ativosSel.map(a => P[a.id].atual ?? P[a.id].custo).sort((x, y) => y - x)[0]; return m && T.atual ? `${pct(m / T.atual * 100)} do total` : 'nenhum ativo'; })(), 'up')}
+              (() => { const m = ativosSel.map(a => P[a.id].atual ?? P[a.id].custo).sort((x, y) => y - x)[0]; return m && T.atualBRL ? `${pct(m / T.atualBRL * 100)} do total` : 'nenhum ativo'; })(), 'up')}
       </div>
       <div class="grid g-2-1">
         ${card('Rendimento', chartSlot(grafico, 300) + `<div class="legend-line">
@@ -2326,7 +2354,7 @@ function vInvestimentos(){
             <span class="muted">Comparar com</span>
             ${['sp', 'ibov'].map(k => `<label class="chip"><input type="checkbox" data-cmp="${k}"${cmp[k] ? ' checked' : ''}><span class="dotc" style="--c:${IDX[k].cor}"></span>${IDX[k].label}</label>`).join('')}
           </div>`, {right: segPer('inv'),
-          dica:`Rentabilidade ponderada no tempo, medida em ${rr === 'USD' ? 'dólares' : 'reais'}: os aportes não contam como ganho. Os índices partem do mesmo dia. O S&P 500 é medido em dólar e o IBOVESPA em reais.`})}
+          dica:`Rentabilidade ponderada no tempo, medida em ${rr === 'USD' ? 'dólares' : 'reais'}: os aportes não contam como ganho e os dividendos contam como se fossem reinvestidos (retorno total). Os índices partem do mesmo dia. O S&P 500 é medido em dólar e o IBOVESPA em reais.`})}
         ${card('Por classe', `<div style="display:grid;justify-items:center;gap:14px">${donutSVG(itClasse, {size:200, esp:28})}${legenda(itClasse)}</div>`)}
       </div>
       ${S.carteiras.filter(c => sel === 'todas' || c.id === sel).map(blocoCarteira).join('')}
