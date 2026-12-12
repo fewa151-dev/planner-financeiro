@@ -687,6 +687,17 @@ function migrar(d){
     p.pagas[a.mes] = (p.pagas[a.mes] != null ? p.pagas[a.mes] : 1) + Math.max(0, Math.round(Number(a.qtd) || 0));
   });
   delete d.antecipacoes;
+  // mini calendário: 0 num mês que ainda não venceu é só "ainda não paga" (o automático), não precisa ficar guardado
+  const agora = new Date(), hojeN = agora.getFullYear() * 1e4 + (agora.getMonth() + 1) * 100 + agora.getDate();
+  d.parcelas.forEach(p => {
+    const c = d.cartoes.find(x => x.id === p.cartaoId) || {}, V = Number(c.vencimento) || 0, F = Number(c.fechamento) || 1;
+    Object.keys(p.pagas || {}).forEach(k => {
+      if (k < d.config.mesAtual || Math.round(p.pagas[k]) > 0) return;
+      const pagto = !V || V >= F ? k : addMonths(k, 1), [y, m] = pagto.split('-').map(Number);
+      const vence = y * 1e4 + m * 100 + Math.min(V || 31, new Date(y, m, 0).getDate());
+      if (hojeN < vence && !((d.contasPagas || {})[pagto] || {})['cartao:' + c.id]) delete p.pagas[k];
+    });
+  });
   // nº de parcelas: calculado de início e término; o próximo campo digitado substitui o início (o mais antigo)
   d.parcelas.forEach(p => {
     if (p.nParc !== undefined) return;
@@ -726,7 +737,8 @@ let S = carregar() || migrar(estadoVazio());   // aparelho novo começa vazio (s
 /* ---------- Cronograma de um parcelamento ----------
    Mês a mês, a partir do início: em cada mês paga-se o número de parcelas informado no mini calendário (p.pagas[mês]);
    sem número informado, conta 1 parcela (mês fechado = paga; mês atual/futuro = prevista). Pagando 2 ou mais num mês,
-   os meses finais somem: o parcelamento termina antes (fim real). Pagando 0, ele se estende. */
+   os meses finais somem: o parcelamento termina antes (fim real). Pagando 0 num mês já fechado, ele se estende.
+   No mês atual e nos futuros, 0 quer dizer "ainda não paga": a parcela continua na fatura e na soma do mês. */
 let memoCron = {};
 function cron(p){
   if (memoCron[p.id]) return memoCron[p.id];
@@ -736,11 +748,12 @@ function cron(p){
   const ini = p.inicio || addMonths(p.ultima, -(n - 1));
   const meses = {}, lista = []; let resto = n, k = ini, fim = ini, guarda = 0;
   while (resto > 0 && guarda++ < 600) {
-    const informado = pg[k] != null, plano = informado ? Math.max(0, Math.round(pg[k])) : 1;
+    const num = Math.round(Number(pg[k])), informado = pg[k] != null && num >= 0;
+    const plano = !informado ? 1 : k >= atual ? Math.max(1, num) : num;
     const q = Math.min(plano, resto), antes = resto;
     resto -= q;
     // mostra: quantas foram pagas (mês fechado sem número = 1; mês atual/futuro sem número = 0, ainda não paga)
-    meses[k] = {antes, qtd:q, depois:resto, informado, mostra: informado ? Math.round(pg[k]) : (pagaAuto(p, k) ? 1 : 0)};
+    meses[k] = {antes, qtd:q, depois:resto, informado, mostra: informado ? num : (pagaAuto(p, k) ? 1 : 0)};
     lista.push(k);
     if (q > 0) fim = k;
     k = addMonths(k, 1);
@@ -1404,6 +1417,8 @@ const pagaAuto = (p, k) => {
   if (c) { const ex = ((S.contasPagas || {})[mesPagamentoFatura(c, k)] || {})['cartao:' + c.id]; if (ex != null) return ex; }
   return hojeISO() >= vencimentoISO(p.cartaoId, k);
 };
+/* paga de fato: o automático, a não ser que o mini calendário diga 0 no mês (a fatura venceu, mas não foi paga) */
+const parcelaPaga = (p, k) => !(p.pagas && p.pagas[k] != null && Math.round(p.pagas[k]) <= 0) && pagaAuto(p, k);
 /* qual fatura de um cartão é paga no mês X (normalmente a do próprio mês) */
 function faturaPagaEm(cartao, X){
   const V = Number(cartao.vencimento), F = Number(cartao.fechamento) || 1;
@@ -1740,7 +1755,7 @@ function vDivida(){
     if (p.inicio && mes < p.inicio) return `<span class="muted">começa em ${mesCurto(p.inicio)}</span>`;
     const cr = cron(p), n = restantesEm(p, mes);
     if (n === 0) return '<span class="muted">quitada</span>';
-    const atual = cr.n - n + 1, mm = cr.meses[mes] || {}, pagaMes = mm.qtd > 0 && pagaAuto(p, mes);
+    const atual = cr.n - n + 1, mm = cr.meses[mes] || {}, pagaMes = mm.qtd > 0 && parcelaPaga(p, mes);
     const sub = pagaMes ? `<span class="pos">✓ paga</span> · faltam ${n - mm.qtd}` : n === 1 ? 'última' : `faltam ${n}`;
     return `<b>${atual}</b><span class="muted"> de ${cr.n}</span><div class="sub2" style="padding:0">${sub}${cr.antecipado ? ` · termina ${mesAbrev(cr.fim)}` : ''}</div>`;
   };
@@ -1770,7 +1785,7 @@ function vDivida(){
   const ordem = (a, b) => (fimOrd(a) > fimOrd(b)) - (fimOrd(a) < fimOrd(b));
 
   /* quitado = a última parcela é anterior ao mês em edição; vai sozinho para a janela de quitados */
-  const quitada = p => !!p.ultima && (fimReal(p) < mes || pagaAuto(p, fimReal(p)));   // última parcela paga: vai para os quitados
+  const quitada = p => !!p.ultima && (fimReal(p) < mes || parcelaPaga(p, fimReal(p)));   // última parcela paga: vai para os quitados
   const linhas = lista => lista.filter(p => !quitada(p)).sort(ordem).map(p => { if (p.ultima && S.ui.cal[p.id]) return linhaCal(p, 9); const st = camposParc(p); return `
       <tr class="${!p.ultima ? 'rec' : ''}">
         <td class="tit">${inTxt(`parcelas:${p.id}:nome`, p.nome, 'Nome da parcela')}</td>
@@ -2795,7 +2810,8 @@ app.addEventListener('change', e => {
       if (!(n >= 0)) { avisar('Use o número de parcelas pagas no mês (0, 1, 2…).', {erro:true}); return agendar(); }
       const antes = (cron(p).meses[field] || {}).antes;
       if (antes != null && n > antes) { avisar(`Em ${mesAbrev(field)} só faltavam ${antes} parcela(s).`, {erro:true}); n = antes; }
-      if (field < S.config.mesAtual && n === 1) delete p.pagas[field]; else p.pagas[field] = n;
+      const desfaz = field < S.config.mesAtual ? n === 1 : n === 0 && !pagaAuto(p, field);   // igual ao automático: não guarda
+      if (desfaz) delete p.pagas[field]; else p.pagas[field] = n;
     }
     return commit();
   }
