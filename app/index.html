@@ -869,15 +869,17 @@ function resolver(it, base){
 
 function calc(mes = S.config.mesAtual){
   const arrec = sum(S.ganhos.map(g => g.valor));
+  /* base "deducoes" (IR): arrecadação − itens marcados "Deduz do IR" (ex.: DAS e vale-transporte), em qualquer linha.
+     Resolve primeiro os outros itens, soma as deduções e depois calcula os que usam essa base. */
   let acima = 0;
-  const fixos = S.fixos.map(it => {
-    const base = it.base === 'acima' ? arrec - acima : arrec;
-    let r;
-    if (it.auto === 'divida') { const v = totalDivida(mes); r = {v, p: base ? v / base * 100 : 0}; }
-    else r = resolver(it, base);
-    acima += r.v;
-    return {it, base, ...r};
+  const um = (it, base) => it.auto === 'divida' ? (v => ({v, p: base ? v / base * 100 : 0}))(totalDivida(mes)) : resolver(it, base);
+  const pre = S.fixos.map(it => {
+    if (it.base === 'deducoes') return null;
+    const base = it.base === 'acima' ? arrec - acima : arrec, r = um(it, base);
+    acima += r.v; return {it, base, ...r};
   });
+  const deducoes = sum(pre.filter(f => f && f.it.deduzIR).map(f => f.v));
+  const fixos = S.fixos.map((it, i) => { if (pre[i]) return pre[i]; const base = arrec - deducoes; return {it, base, ...um(it, base)}; });
   const totalFixos = sum(fixos.map(f => f.v));
   const impostos = sum(fixos.filter(f => f.it.imposto).map(f => f.v));
   const liquido = arrec - impostos;
@@ -1583,12 +1585,14 @@ function vOrcamento(){
           ${par('fixos', it, v, p)}
           <td><select class="f" data-set="fixos:${it.id}:base" style="min-width:132px">
               <option value="bruta"${it.base !== 'acima' ? ' selected' : ''}>Arrecadação</option>
-              <option value="acima"${it.base === 'acima' ? ' selected' : ''}>Arrecadação − acima</option></select></td>
-          <td><label class="chip" data-tip="${esc(tipHTML('Imposto', [['Desconta do salário líquido', '']]))}"><input type="checkbox" data-set="fixos:${it.id}:imposto"${it.imposto ? ' checked' : ''}>Imposto</label></td>
+              <option value="acima"${it.base === 'acima' ? ' selected' : ''}>Arrecadação − acima</option>
+              <option value="deducoes"${it.base === 'deducoes' ? ' selected' : ''}>Arrecadação − deduções</option></select></td>
+          <td><label class="chip" data-tip="${esc(tipHTML('Deduz do IR', [['Sai da base do imposto de renda', '(ex.: DAS, vale-transporte)']]))}"><input type="checkbox" data-set="fixos:${it.id}:deduzIR"${it.deduzIR ? ' checked' : ''}>Deduz do IR</label>
+          <label class="chip" data-tip="${esc(tipHTML('Imposto', [['Desconta do salário líquido', '']]))}"><input type="checkbox" data-set="fixos:${it.id}:imposto"${it.imposto ? ' checked' : ''}>Imposto</label></td>
           ${acts('fixos', it.id)}</tr>`).join('')}</tbody>
     </table></div>
     <p class="hint" style="margin:12px 0 0">Salário líquido (arrecadação − impostos): <b style="color:var(--ink)">${brl(c.liquido)}</b> · ${pct(c.arrec ? c.totalFixos / c.arrec * 100 : 0)} da arrecadação vai para despesas fixas</p>`,
-    {right:`<span class="tot">${brl(c.totalFixos)}</span>`, dica:'O % é calculado sobre a base escolhida. “Arrecadação − acima” desconta os itens das linhas de cima (é assim que o IR incide sobre salário − DAS). Itens marcados como Imposto definem o salário líquido.',
+    {right:`<span class="tot">${brl(c.totalFixos)}</span>`, dica:'O % é calculado sobre a base escolhida. “Arrecadação − deduções” desconta os itens marcados “Deduz do IR” (use no IR: salário − DAS − vale-transporte). “Arrecadação − acima” desconta os itens das linhas de cima. Itens marcados como Imposto definem o salário líquido.',
      foot:`<button class="btn ghost" data-act="add" data-col="fixos">${ico('plus')} Despesa fixa</button>`});
 
   const fundos = card('Resultado primário · fundos', `
@@ -1721,7 +1725,7 @@ function vContas(){
         ${kpi('Faturas dos cartões', brl(tFat), `faturas de ${mesAbrev(mes)}`, 'divida')}
       </div>
       <section class="card contas">
-        ${secao('Impostos', tImp, impostos.map(f => linhaCk('fx:' + f.it.id, esc(f.it.nome), f.v, f.it.modo === 'pct' ? `${pct(f.p)} ${f.it.base === 'acima' ? 'da base após os itens acima' : 'da arrecadação'}` : '')).join('') || '<p class="muted">Nenhum imposto no Orçamento.</p>')}
+        ${secao('Impostos', tImp, impostos.map(f => linhaCk('fx:' + f.it.id, esc(f.it.nome), f.v, f.it.modo === 'pct' ? `${pct(f.p)} ${f.it.base === 'acima' ? 'da base após os itens acima' : f.it.base === 'deducoes' ? 'da arrecadação − deduções' : 'da arrecadação'}` : '')).join('') || '<p class="muted">Nenhum imposto no Orçamento.</p>')}
         ${secao('Gastos fixos', tFix, fixos.map(f => linhaCk('fx:' + f.it.id, esc(f.it.nome), f.v)).join('') || '<p class="muted">Nenhum gasto fixo no Orçamento.</p>')}
         ${secao('Faturas dos cartões', tFat, (faturas.map(blocoFatura).join('') + semCartao.map(p => linhaCk('parc:' + p.id, esc(p.nome), pagamentoEm(p, mes), 'sem cartão · ' + qualParcela(p))).join('')) || `<p class="muted">Nenhuma parcela nas faturas de ${mesAbrev(mes)}.</p>`,
             `Faturas que vencem em ${nomeMes}. Depois do vencimento, a fatura já aparece como paga (desmarque se não pagou). Clique num cartão para ver as parcelas.`)}
